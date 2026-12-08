@@ -7,13 +7,14 @@ from uuid import uuid4
 from datetime import datetime, timezone
 from urllib.parse import unquote
 
-LINK_RE = re.compile(r'(?<!!)\[[^\]]+\]\(([^)]+\.md)(?:#[^)]*)?\)')
+LINK_LABEL_PATTERN = r'\[(?:\\[^\r\n]|[^\\\]\r\n])+\]'
+LINK_RE = re.compile(r'(?<!!)(?<!\\)' + LINK_LABEL_PATTERN + r'\(([^)]+\.md)(?:#[^)]*)?\)')
 FENCE_RE = re.compile(r'^\s*(```|~~~)')
 
 
 def title_of(text: str, fallback: str = 'Untitled') -> str:
-    match = re.search(r'^#\s+(.+)$', text, re.M)
-    return match.group(1).strip() if match else fallback
+    match = re.search(r'^#[ \t]+([^\r\n]+)', text, re.M)
+    return (match.group(1).strip() or fallback) if match else fallback
 
 
 def category_of(text: str) -> str:
@@ -39,23 +40,45 @@ def template(category: str = 'idea', title: str = '') -> str:
     return f'---\ncategory: {category}\n---\n\n# {title}\n' + headings[category] + '\n'
 
 
-def update_placeholder_links(notes_dir: Path, target: Path, text: str, recovery_dir: Path) -> list[str]:
-    """Resolve generated link labels after a target gets its first H1 title.
+def _escape_link_label(label: str) -> str:
+    return label.replace('\\', '\\\\').replace('[', r'\[').replace(']', r'\]')
 
-    Keep custom labels and code examples intact. Use normal conflict detection
-    and recovery copies for every source changed; return failures to the UI.
+
+def update_link_titles(notes_dir: Path, target: Path, text: str, recovery_dir: Path) -> list[str]:
+    """Refresh incoming title labels using the target's stable Markdown path.
+
+    Saved versions identify older title labels, including links left stale by
+    earlier app versions. Distinct custom labels and code examples are kept.
     """
     from .storage import ExternalChangeError, load_note, save_note
 
-    heading = re.search(r'^#[ \t]+([^\r\n]+)', text, re.M)
-    if not heading or not heading.group(1).strip():
+    title = title_of(text, '')
+    if not title or target.parent.resolve() != notes_dir.resolve():
         return []
-    title = heading.group(1).strip()
-    label = title.replace('\\', '\\\\').replace('[', r'\[').replace(']', r'\]')
-    pattern = re.compile(r'(?<!!)(?<!\\)\[(?:New linked idea|New Linked Note)\]\(([^)]+)\)')
+    target_path = target.resolve()
+    label = _escape_link_label(title)
+    old_labels = {'New linked idea', 'New Linked Note'}
+    for version in recovery_dir.glob(f'{target.stem}.*.md'):
+        # Unsaved editor copies were never authoritative titles.
+        if '.unsaved-' in version.name:
+            continue
+        try:
+            previous, _ = load_note(version)
+        except (OSError, UnicodeError):
+            continue
+        previous_title = title_of(previous, '')
+        if previous_title:
+            old_labels.update((previous_title, _escape_link_label(previous_title)))
+
+    # Leave current labels alone and accept both historical escaping styles.
+    old_labels.discard(label)
+    labels = '|'.join(re.escape(value) for value in sorted(old_labels, key=len, reverse=True))
+    if not labels:
+        return []
+    pattern = re.compile(r'(?<!!)(?<!\\)\[(?:' + labels + r')\]\(([^)]+)\)')
     failures = []
     for source in notes_dir.glob('*.md'):
-        if source.resolve() == target.resolve():
+        if source.resolve() == target_path:
             continue
         try:
             original, digest = load_note(source)
@@ -63,7 +86,7 @@ def update_placeholder_links(notes_dir: Path, target: Path, text: str, recovery_
             lines = []
             def replace(match):
                 dest = unquote(match.group(1).split('#', 1)[0])
-                if '://' in dest or (source.parent / dest).resolve() != target.resolve():
+                if '://' in dest or (source.parent / dest).resolve() != target_path:
                     return match.group(0)
                 return f'[{label}]({match.group(1)})'
             for line in original.splitlines(keepends=True):
@@ -141,7 +164,7 @@ def scan(notes_dir: Path) -> list[dict]:
 def link_for(source: Path, dest: Path, label: str) -> str:
     if source.parent.resolve() != dest.parent.resolve():
         raise ValueError('Cross-collection note links are not supported')
-    return f'[{label}]({dest.name})'
+    return f'[{_escape_link_label(label)}]({dest.name})'
 
 
 def trash_note(path: Path, trash_dir: Path) -> Path:

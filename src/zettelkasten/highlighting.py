@@ -8,6 +8,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .collection import LINK_LABEL_PATTERN
+
 
 @dataclass(frozen=True)
 class Span:
@@ -18,7 +20,7 @@ class Span:
 
 HEADING = re.compile(r"^(#{1,6})[ \t]+.+$")
 FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
-LINK = re.compile(r"!?\[[^\]\n]*\]\([^\n)]*\)")
+LINK = re.compile(r"(?P<image>!?)(?P<label>" + LINK_LABEL_PATTERN + r")\((?P<destination>[^\n)]*)\)")
 CITATION = re.compile(r"\[@[^\]\n]+\]")
 INLINE_CODE = re.compile(r"(?<!`)`[^`\n]+`(?!`)")
 BOLD = re.compile(r"(?<!\\)(?<!\*)\*\*(?!\s).+?(?<!\s)\*\*(?!\*)")

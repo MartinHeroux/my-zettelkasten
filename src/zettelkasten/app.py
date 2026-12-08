@@ -14,9 +14,9 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
 
-from .highlighting import spans
+from .highlighting import LINK, spans
 from .bibliography import BibError, read_bib
-from .collection import archived_of, title_of, category_of, scan, template, link_for, trash_note, update_placeholder_links
+from .collection import LINK_LABEL_PATTERN, archived_of, title_of, category_of, scan, template, link_for, trash_note, update_link_titles
 from .onboarding import ensure_welcome, get_default_collection, save_default_collection, clear_default_collection, create_collection, collection_is_valid, get_recent_collections, clear_recent_collections
 from .storage import ExternalChangeError, load_note, new_note_path, preserve_unsaved_copy, save_note
 
@@ -78,6 +78,9 @@ class EditorApp:
         self._loading = False
         self._autosave_job = None
         self._highlight_job = None
+        self.raw_links = tk.BooleanVar(master=root, value=False)
+        self._compact_links = {}
+        self._link_tooltip = None
         self._make_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind("<Control-s>", lambda e: self._shortcut_save())
@@ -104,6 +107,10 @@ class EditorApp:
         self.text.bind("<KeyPress>", self._popup_keypress, add="+")
         self.text.bind("<Control-Return>", self._follow_at_cursor, add="+")
         self.text.bind("<Control-Button-1>", self._follow_at_cursor, add="+")
+        self.text.bind("<Motion>", self._hover_note_link, add="+")
+        self.text.bind("<Leave>", self._hide_link_tooltip, add="+")
+        self.text.bind("<Button-1>", self._click_note_link, add="+")
+        self.text.bind("<KeyPress>", self._protect_compact_links, add="+")
         self._install_shortcuts()
         self._install_edit_shortcuts()
         self._set_status("Ready — Idea or Open a Markdown note")
@@ -183,12 +190,18 @@ class EditorApp:
         self.source_list.bind('<Double-Button-1>', self._source_double_click)
         ttk.Label(right, text="Links to").pack(anchor="w")
         self.outgoing_list = tk.Listbox(right, height=9, width=28, exportselection=False)
-        self.outgoing_list.pack(fill="both", expand=True, pady=(0, 12))
+        self.outgoing_list.pack(fill="both", expand=True)
         self.outgoing_list.bind("<Double-Button-1>", lambda e: self._open_relation(self.outgoing_list, self.outgoing_paths))
+        scrollbar = ttk.Scrollbar(right, orient="horizontal", command=self.outgoing_list.xview)
+        scrollbar.pack(fill="x")
+        self.outgoing_list.configure(xscrollcommand=scrollbar.set)
         ttk.Label(right, text="Linked from").pack(anchor="w")
         self.incoming_list = tk.Listbox(right, height=9, width=28, exportselection=False)
         self.incoming_list.pack(fill="both", expand=True)
         self.incoming_list.bind("<Double-Button-1>", lambda e: self._open_relation(self.incoming_list, self.incoming_paths))
+        scrollbar = ttk.Scrollbar(right, orient="horizontal", command=self.incoming_list.xview)
+        scrollbar.pack(fill="x")
+        self.incoming_list.configure(xscrollcommand=scrollbar.set)
         self.text = tk.Text(frame, wrap="word", undo=True, maxundo=500, autoseparators=True,
                             padx=16, pady=16, relief="flat", borderwidth=0, insertwidth=2,
                             tabs=("2c",), exportselection=False,
@@ -253,6 +266,9 @@ class EditorApp:
             self.text.mark_set('insert', 'end-1c')
             return 'break'
         selection = self.text.tag_ranges('sel')
+        if action in ('cut', 'paste') and getattr(self, '_compact_links', None):
+            if self._reveal_partial_link(*(selection or ('insert', 'insert'))):
+                return 'break'
         if action in ('copy', 'cut'):
             if not selection:
                 return 'break'
@@ -334,6 +350,10 @@ class EditorApp:
             editmenu.add_command(label=label, accelerator=shortcut,
                                  command=lambda name=action: self._edit_action(name))
         menu.add_cascade(label='Edit', menu=editmenu)
+        viewmenu = tk.Menu(menu, tearoff=False)
+        viewmenu.add_checkbutton(label='Show Raw Markdown Links', variable=self.raw_links,
+                                 command=self._apply_highlighting)
+        menu.add_cascade(label='View', menu=viewmenu)
 
         notemenu = tk.Menu(menu, tearoff=False)
         for label, action, shortcut in (
@@ -424,6 +444,7 @@ class EditorApp:
         self.text.tag_configure("italic", font=self.fonts["italic"])
         self.text.tag_configure("inlinecode", font=self.fonts["code"], background="#e9edf1", foreground="#5b355f")
         self.text.tag_configure("codeblock", font=self.fonts["code"], background="#f0f2f4", foreground="#454d58")
+        self.text.tag_configure("hidden_note_link", elide=True)
         self.text.tag_configure("link", foreground="#006f9b", underline=True)
         self.text.tag_configure("citation", foreground="#8c4b16")
         self.text.tag_configure("find_match", background="#ffe59a")
@@ -464,9 +485,115 @@ class EditorApp:
         # Tkinter Text indices count characters, not bytes. +Nc works for Unicode.
         for tag in ("bold", "italic", "inlinecode", "codeblock", "link", "citation", *(f"heading{i}" for i in range(1, 7))):
             self.text.tag_remove(tag, "1.0", "end")
+        self._hide_link_tooltip()
+        self.text.tag_remove("hidden_note_link", "1.0", "end")
+        for tag in self._compact_links:
+            self.text.tag_delete(tag)
+        self._compact_links.clear()
+        titles = {note['path']: note['title'] for note in self.inventory}
         for span in spans(source):
             self.text.tag_add(span.kind, f"1.0+{span.start}c", f"1.0+{span.end}c")
+            if span.kind == "link" and self.path and not self.raw_links.get():
+                self._compact_note_link(source, span, titles)
         self.text.tag_raise("sel")
+
+    def _compact_note_link(self, source, span, titles):
+        match = LINK.fullmatch(source[span.start:span.end])
+        if match is None or match['image']:
+            return
+        try:
+            destination = urlsplit(match['destination'])
+        except ValueError:
+            return
+        if destination.scheme or destination.netloc or destination.path.startswith('/'):
+            return
+        target = (self.path.parent / unquote(destination.path)).resolve()
+        if target not in titles:
+            return
+        label = match['label'][1:-1]
+        end = len(label)
+        if end > 52:
+            end = label.rfind(' ', 24, 53)
+            if end == -1:
+                end = 52
+            # Keep an escaped character together with its escape marker.
+            if label[end - 1] == chr(92):
+                end -= 1
+        label_start = span.start + 1
+        tag = f"compact_note_link_{span.start}"
+        self._compact_links[tag] = (target, titles[target])
+        self.text.tag_add(tag, f"1.0+{span.start}c", f"1.0+{span.end}c")
+        self.text.tag_add("hidden_note_link", f"1.0+{span.start}c", f"1.0+{label_start}c")
+        self.text.tag_add("hidden_note_link", f"1.0+{label_start + end}c", f"1.0+{span.end}c")
+        for escape in re.finditer(r"\\[\\\[\]]", label[:end]):
+            offset = label_start + escape.start()
+            self.text.tag_add("hidden_note_link", f"1.0+{offset}c", f"1.0+{offset + 1}c")
+
+    def _note_link_at_pointer(self, event):
+        index = self.text.index(f"@{event.x},{event.y}")
+        box = self.text.bbox(index)
+        if not box:
+            return None
+        x, y, width, height = box
+        if x <= event.x < x + width and y <= event.y < y + height:
+            return next((tag for tag in self.text.tag_names(index) if tag in self._compact_links), None)
+        return None
+
+    def _click_note_link(self, event):
+        tag = self._note_link_at_pointer(event)
+        if tag:
+            self._hide_link_tooltip()
+            self.open_note(self._compact_links[tag][0])
+            return "break"
+
+    def _hover_note_link(self, event):
+        tag = self._note_link_at_pointer(event)
+        if self._link_tooltip and self._link_tooltip[0] == tag:
+            return
+        self._hide_link_tooltip()
+        if tag:
+            tooltip = tk.Toplevel(self.root)
+            tooltip.wm_overrideredirect(True)
+            tooltip.wm_geometry(f"+{event.x_root + 12}+{event.y_root + 20}")
+            ttk.Label(tooltip, text=self._compact_links[tag][1], wraplength=420,
+                      padding=6, relief="solid").pack()
+            self._link_tooltip = (tag, tooltip)
+            self.text.configure(cursor="hand2")
+
+    def _hide_link_tooltip(self, event=None):
+        if self._link_tooltip:
+            self._link_tooltip[1].destroy()
+            self._link_tooltip = None
+            self.text.configure(cursor="xterm")
+
+    def _reveal_partial_link(self, start, end):
+        """Reveal raw syntax before an edit that would cut through a link."""
+        for tag in self._compact_links:
+            ranges = self.text.tag_ranges(tag)
+            if not ranges:
+                continue
+            left, right = ranges[0], ranges[-1]
+            overlaps = self.text.compare(start, "<", right) and self.text.compare(end, ">", left)
+            whole_link = self.text.compare(start, "<=", left) and self.text.compare(end, ">=", right)
+            if overlaps and not whole_link:
+                self.raw_links.set(True)
+                self._apply_highlighting()
+                return True
+        return False
+
+    def _protect_compact_links(self, event):
+        if not self._compact_links:
+            return
+        deleting = event.keysym in ("BackSpace", "Delete")
+        typing = event.char and (event.char.isprintable() or event.keysym in ("Return", "Tab"))
+        if not deleting and not typing:
+            return
+        selection = self.text.tag_ranges("sel")
+        start, end = selection or ("insert", "insert")
+        if deleting and not selection:
+            start, end = ("insert-1c", "insert") if event.keysym == "BackSpace" else ("insert", "insert+1c")
+        if self._reveal_partial_link(start, end):
+            return "break"
 
     def _schedule_autosave(self):
         if self._autosave_job:
@@ -623,8 +750,9 @@ class EditorApp:
             if not automatic:
                 messagebox.showinfo("No note", "Use New or Open first.")
             return False
+        content = self._content()
         try:
-            digest = save_note(self.path, self._content(), self.expected_hash, self.recovery_dir)
+            digest = save_note(self.path, content, self.expected_hash, self.recovery_dir)
         except ExternalChangeError:
             self.conflicted = True
             self._set_status("CONFLICT — file changed on disk. Reload or save recovery copy before leaving.")
@@ -641,7 +769,7 @@ class EditorApp:
         self.conflicted = False
         self._refresh_inbox_count()
         self._set_status(f"Saved {self.path.name}{' (autosave)' if automatic else ''}")
-        failures = update_placeholder_links(self.notes_dir, self.path, self._content(), self.recovery_dir)
+        failures = update_link_titles(self.notes_dir, self.path, content, self.recovery_dir)
         if failures:
             self._set_status('Note saved; could not update link labels in: ' + ', '.join(failures))
         self.refresh_inventory()
@@ -1216,7 +1344,7 @@ class EditorApp:
             self.text.mark_set('insert', self.text.index(f'@{event.x},{event.y}'))
         line = self.text.get('insert linestart', 'insert lineend')
         col = int(self.text.index('insert').split('.')[1])
-        for match in re.finditer(r'(!?)\[[^\]]+\]\(([^)]+)\)', line):
+        for match in re.finditer(r'(?<!\\)(!?)' + LINK_LABEL_PATTERN + r'\(([^)]+)\)', line):
             if not (match.start() <= col <= match.end()):
                 continue
             raw = match.group(2).strip()
@@ -1336,6 +1464,7 @@ class EditorApp:
         self.text.delete(start, 'insert')
         self.text.insert(start, replacement)
         self._close_popup()
+        self._apply_highlighting()
         self.text.focus_set()
         self._update_sources()
 
